@@ -31,9 +31,16 @@ Every record has a globally unique ID, an `ownerId` and change timestamps from
 day one, so sync (v1.3) and multiple users (someday) need no migration.
 
 - **IDs** are UUIDv7 (time-sortable).
-- **`ownerId`** is one UUID generated on first run and kept in local config;
-  there are no accounts.
+- **`ownerId`** identifies the person, not the install: one UUID generated on
+  the first device's first run and kept in local config; there are no
+  accounts. A new device adopts the existing `ownerId` when it first joins
+  sync (v1.3), and refuses to sync if it already holds data under a different
+  one.
 - **Timestamps** are `createdAt` and `updatedAt`, ISO 8601 UTC strings.
+  Tasks and projects also carry `completedAt` and `droppedAt`, set by the
+  action and cleared by Reactivate (empty unless that is the current status).
+  A task closed through its project shows the project's date; nothing is
+  copied onto the task. No general audit log.
 - The core never generates IDs or reads the clock: both are injected, so tests
   use fixed values.
 
@@ -50,11 +57,50 @@ from that freshly computed list or a task ID.
 
 ### States
 
-- **Task:** `active` → `completed` | `dropped`.
+- **Task:** `active` → `completed` | `dropped`; **Reactivate** returns either
+  to `active` and blocks its dependents again.
   For a repeating task, Check keeps it `active` and logs an occurrence; Finish
   sets it `completed`.
 - **Project:** `active` | `onHold` | `completed` | `dropped`.
   `onHold` hides all its tasks from Available.
+- Projects never complete themselves. An `active` project with no open tasks
+  is **stalled** (computed); clients prompt to complete or drop it.
+- **Folder:** no status in v1.x; folders only organize. A task is affected by
+  its project and nothing above it. *Revisit after real use.*
+- **A status changes only by an explicit action on that record**
+  ([ADR 0013](docs/adr/0013-status-changes-only-by-explicit-action.md)). Completing
+  or dropping a project writes nothing to its tasks. Instead, a task is
+  **closed** when it is `completed` or `dropped`, or its project is; this is
+  computed by the core, never stored. Closed prerequisites free their
+  dependents (rule 5), so ending a project frees dependents of its remaining
+  tasks, and reactivating it blocks them again. The core computes that impact
+  so clients warn before either change.
+- **Delete** removes a task or project for good (mistakes, not decisions):
+  dependency links to it go too. Deleting a non-empty project deletes its
+  tasks after a warning. Sync must carry deletions. Arrives in v1.0; until
+  then, Drop covers mis-captures.
+
+### Dates ([ADR 0012](docs/adr/0012-floating-defer-and-due-dates.md))
+
+Defer and due dates are floating local date-times with no zone
+(`2026-12-04T09:00`, or date-only `2026-12-04`: start of day for defer, end
+of day for due), compared with the device's local clock. Repeat rules run in
+floating time. Record timestamps stay UTC instants.
+
+### Project dates
+
+A project may have its own defer date (v0.5) and due date (v1.0). Neither is
+copied onto its tasks: a project's future defer date makes its tasks
+deferred (rule 3), and a task's effective due date is the earlier of its own
+and its project's (Overdue, Forecast).
+
+### Order
+
+A task's position in its project (or the Inbox) is a **rank** on the task: a
+sortable string (fractional indexing). Moving a task rewrites only its own
+rank, so concurrent reorders on two devices merge under per-field
+last-write-wins. Ranks arrive in v0.5; a task moved into a project goes to
+the end. The Inbox displays oldest first until a client can reorder it.
 
 ### Availability
 
@@ -62,12 +108,15 @@ A task is **Available** when all hold:
 
 1. It is `active`.
 2. Its defer date is empty or in the past.
-3. Its project is `active`, or it is in the Inbox.
-4. If its project is sequential, it is the first unfinished task.
-5. Every prerequisite is `completed` or `dropped`.
+3. It is in the Inbox, or its project is `active` and not deferred.
+4. If its project is sequential, it is the first open task in project order.
+5. Every prerequisite is closed (`completed` or `dropped`, itself or through
+   its project).
 
 A task is **Blocked** when rules 1–4 hold and rule 5 fails.
-Sequential order and dependencies both apply. A prerequisite inside an on-hold
+Sequential order and dependencies both apply. Rule 4 is about order, not
+availability: a deferred, Blocked or repeating first task holds back the rest
+of its sequential project. A prerequisite inside an on-hold
 project keeps its dependents blocked. Overdue tasks remain Available.
 
 ### Dependencies ([ADR 0009](docs/adr/0009-dependencies-availability-only.md))
@@ -87,9 +136,21 @@ project keeps its dependents blocked. Overdue tasks remain Available.
 - Rules are stored as RFC 5545 **RRULE**; the engine accepts any valid rule.
 - Two schemes: **from completion** (next = Check date + interval) and
   **from schedule** (next = previous scheduled date per rule).
+- The rule generates **occurrence dates** from a stored start date (from
+  completion: Check date + interval). Each occurrence's defer date and
+  occurrence due keep the offsets from the occurrence date they had when the
+  rule was set ("Pay rent": occurrence the 15th, deferred 5 days before).
+  Series due is a fixed date, outside this. A repeating task with neither
+  date is always available; Check just logs an occurrence.
+- From schedule, the next occurrence date is the first rule date after both
+  the current occurrence date and now: missed occurrences are skipped (not
+  logged), and an early Check consumes the current occurrence.
 - **Check** logs an occurrence (kept as history) and advances the defer date.
 - **Finish** completes the task for good.
-- Dependents stay blocked until Finish.
+- When the rule runs out (`UNTIL`, `COUNT`), Checking the last occurrence
+  Finishes the task.
+- Dependents stay blocked until Finish. Likewise, a repeating task in a
+  sequential project holds back the tasks after it until Finish.
 - Due date target per repeating task: **occurrence** (default, advances with
   each Check) or **series** (fixed deadline for Finish). The model allows both
   at once; v1 UI exposes one. *Revisit the default after real use.*
@@ -124,11 +185,11 @@ apps/mac/          v1.4 Tauri app (created when that version starts)
 |---|---|---|
 | v0.1 | Walking skeleton | Core + tests + bare CLI, Inbox only: add a task, complete a task, list Available; JSON-file storage |
 | v0.2 | Real storage | TinyBase replaces the JSON file behind the repository; no feature changes, no v0.1 data migration |
-| v0.3 | Drop | Drop a task |
+| v0.3 | Drop and reactivate | Drop a task; reactivate a completed or dropped task |
 | v0.4 | Defer dates | Defer dates (availability rule 2) |
-| v0.5 | Projects | Parallel projects and project status, including `onHold` (rule 3); move tasks out of the Inbox |
+| v0.5 | Projects | Parallel projects, project status including `onHold`, project defer date (rule 3); move tasks out of the Inbox; task ranks |
 | v0.6 | Sequential projects | Sequential projects (rule 4) |
-| v1.0 | Daily driver, one Mac | Ink TUI; folders, due dates, quick capture, Forecast view |
+| v1.0 | Daily driver, one Mac | Ink TUI; folders, due dates, quick capture, Forecast view, delete |
 | v1.1 | Dependencies | Waiting on…, Add follow-up, badges, Blocked view, cycle rejection |
 | v1.2 | Repeats | Check/Finish, presets + nth-weekday, occurrence/series due |
 | v1.3 | Sync | Self-hosted TinyBase sync server; two Macs in sync |
@@ -156,11 +217,10 @@ notifications, flags, time estimates.
   at the start of v0.2; the initial survey had unconfirmed details. Choose
   the persister (file or SQLite) then.
 - Revisit the occurrence-due default after real use.
-- v0.4: are defer dates instants or calendar dates? Leaning: instants (ISO
-  UTC), with date-only input meaning local start of day.
-- v0.6: rule 4 says "first unfinished task", but **Finish** is a repeat term.
-  Leaning: "the first `active` task in project order", with a glossary note.
-  Also confirm that a deferred or Blocked first task holds back the rest.
+- Ticket review (next session): bring #3, #4, #7, #8, #9 in line with the
+  2026-12-02 decisions (atomic writes and a format version for the JSON file,
+  CLI error cases, floating dates, ranks/project defer/stalled, rule 4
+  wording); #6 needs `droppedAt`.
 
 ## Changelog
 
@@ -172,3 +232,10 @@ notifications, flags, time estimates.
   Roadmap split into v0.1–v0.6 single-concept steps (JSON storage first,
   TinyBase in v0.2). Identity, local data dir, CLI task references and
   toolchain specified. ADR 0011 added. Versions tracked as GitHub milestones.
+- 2026-12-02: Third grilling session (domain review). `ownerId` identifies
+  the person. Closed/Open computed, never cascaded; Reactivate, Delete,
+  Stalled, `completedAt`/`droppedAt`, task ranks, project defer/due dates,
+  folders without status. Rule 4 settled (first open task holds back the
+  rest). Repeats: occurrence dates with offsets, missed/early Checks, rule
+  exhaustion Finishes. ADRs 0012 (floating dates) and 0013 (status changes
+  only by explicit action). Glossary filled out.
